@@ -176,7 +176,7 @@ func (svc *Service) generate(codeTmpl string, reqSpec *domain.HTTPRequestSpec, c
 
 	// trim the last backslash
 	out = strings.TrimSpace(out)
-	out = strings.TrimSuffix(out, "\\")
+	out = strings.TrimSpace(strings.TrimSuffix(out, "\\"))
 	out += "\n"
 
 	return out, nil
@@ -260,7 +260,8 @@ print(response.text)
 
 func (svc *Service) GenerateCurlCommand(reqSpec *domain.HTTPRequestSpec, collectionHeaders []domain.KeyValue, collectionAuth *domain.Auth) (string, error) {
 	// Define a Go template to generate the `curl` command
-	const curlTemplate = `{{- if eq .Method "HEAD" }}curl --head "{{ .URL }}"{{- else }}curl -X {{ .Method }} "{{ .URL }}"{{- end }}{{ if .Request.Headers }} \
+	const curlTemplate = `{{- if eq .Method "HEAD" }}curl --head "{{ .URL }}"{{- else }}curl -X {{ .Method }} "{{ .URL }}"{{- end }} \
+{{- if .Request.Headers }}
 {{- range $i, $header := .Request.Headers }}
 	{{- if $header.Enable }}
     -H "{{ $header.Key }}: {{ $header.Value }}" \
