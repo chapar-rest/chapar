@@ -365,3 +365,42 @@ func TestGenerateDotNetHttpClientCommand(t *testing.T) {
 		}
 	}
 }
+
+// A curl command is one shell command: every line but the last must end in a
+// backslash, also when the request has no headers and the body flag follows
+// the URL line directly.
+func TestGenerateCurlCommandContinuesLinesWithoutHeaders(t *testing.T) {
+	tests := []struct {
+		name string
+		body domain.Body
+	}{
+		{name: "json", body: domain.Body{Type: "json", Data: `{"name": "Test"}`}},
+		{name: "text", body: domain.Body{Type: "text", Data: "hello"}},
+		{name: "urlEncoded", body: domain.Body{Type: "urlEncoded", URLEncoded: []domain.KeyValue{{Key: "name", Value: "test", Enable: true}}}},
+		{name: "binary", body: domain.Body{Type: "binary", BinaryFilePath: "/tmp/data.bin"}},
+	}
+
+	svc := &Service{}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			spec := &domain.HTTPRequestSpec{
+				Method:  domain.RequestMethodPOST,
+				URL:     "https://api.example.com/users",
+				Request: &domain.HTTPRequest{Body: tt.body},
+			}
+			code, err := svc.GenerateCurlCommand(spec, nil, nil)
+			if err != nil {
+				t.Fatalf("GenerateCurlCommand() error = %v", err)
+			}
+			lines := strings.Split(strings.TrimRight(code, "\n"), "\n")
+			if len(lines) < 2 {
+				t.Fatalf("expected a multi-line command, got:\n%s", code)
+			}
+			for _, line := range lines[:len(lines)-1] {
+				if !strings.HasSuffix(strings.TrimRight(line, " \t"), `\`) {
+					t.Errorf("line %q does not end with a line continuation, command would break:\n%s", line, code)
+				}
+			}
+		})
+	}
+}
