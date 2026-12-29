@@ -55,3 +55,25 @@ func TestEnvironmentSetKeyTurnsValueOn(t *testing.T) {
 		t.Fatalf("after SetKey: %+v", kv)
 	}
 }
+
+func TestApplyToHTTPRequestReplacesVariablesInURLEncodedBody(t *testing.T) {
+	env := &Environment{Spec: EnvSpec{Values: []KeyValue{
+		{Key: "token", Value: "secret", Enable: true},
+		{Key: "user", Value: "ada", Enable: true},
+	}}}
+	req := &HTTPRequestSpec{Request: &HTTPRequest{Body: Body{
+		Type: RequestBodyTypeUrlencoded,
+		URLEncoded: []KeyValue{
+			{Key: "api_key", Value: "{{token}}", Enable: true},
+			{Key: "user", Value: "{{user}}:{{token}}", Enable: true},
+		},
+	}}}
+
+	env.ApplyToHTTPRequest(req)
+
+	for i, want := range []string{"secret", "ada:secret"} {
+		if got := req.Request.Body.URLEncoded[i].Value; got != want {
+			t.Errorf("field %d = %q, want %q", i, got, want)
+		}
+	}
+}

@@ -222,8 +222,8 @@ func (e *Environment) ApplyToHTTPRequest(req *HTTPRequestSpec) {
 
 		for i, kv := range req.Request.Body.URLEncoded {
 			// if value contain the variable in double curly braces then replace it
-			if strings.Contains(kv.Value, "{{"+kv.Key+"}}") {
-				req.Request.Body.URLEncoded[i].Value = strings.ReplaceAll(kv.Value, "{{"+kv.Key+"}}", kv.Value)
+			if strings.Contains(kv.Value, "{{"+envKv.Key+"}}") {
+				req.Request.Body.URLEncoded[i].Value = strings.ReplaceAll(kv.Value, "{{"+envKv.Key+"}}", envKv.Value)
 			}
 		}
 
