@@ -2,6 +2,8 @@ package codegen
 
 import (
 	"bytes"
+	"fmt"
+	"slices"
 	"strings"
 	"text/template"
 
@@ -52,7 +54,51 @@ func (svc *Service) applyVariables(req *domain.HTTPRequestSpec, collectionHeader
 	// Apply authentication to headers for code generation
 	svc.applyAuthToHeaders(r)
 
+	keepSendable(r.Request)
+
 	return r
+}
+
+// keepSendable reduces the request to what would actually be sent, so the
+// templates can emit every item they are given: disabled items are dropped, and
+// a file field with several files becomes one field per file, each holding
+// exactly one path, the way the request itself is sent.
+func keepSendable(req *domain.HTTPRequest) {
+	req.Headers = enabledOnly(req.Headers)
+	req.Body.URLEncoded = enabledOnly(req.Body.URLEncoded)
+
+	var fields []domain.FormField
+	for _, field := range req.Body.FormData.Fields {
+		if !field.Enable {
+			continue
+		}
+		if field.Type != domain.FormFieldTypeFile {
+			fields = append(fields, field)
+			continue
+		}
+		for _, file := range field.Files {
+			single := field
+			single.Files = []string{file}
+			fields = append(fields, single)
+		}
+	}
+	req.Body.FormData.Fields = fields
+
+	// The multipart content type carries a boundary only the generated code
+	// knows, so one set by hand would make the body unreadable.
+	if req.Body.Type == domain.RequestBodyTypeFormData {
+		req.Headers = slices.DeleteFunc(req.Headers, isContentType)
+	}
+}
+
+func enabledOnly(items []domain.KeyValue) []domain.KeyValue {
+	var enabled []domain.KeyValue
+	for _, item := range items {
+		if item.Enable {
+			enabled = append(enabled, item)
+		}
+	}
+	return enabled
 }
 
 func (svc *Service) applyAuthToHeaders(req *domain.HTTPRequestSpec) {
@@ -133,37 +179,25 @@ func (svc *Service) applyAuthToHeaders(req *domain.HTTPRequestSpec) {
 func (svc *Service) generate(codeTmpl string, reqSpec *domain.HTTPRequestSpec, collectionHeaders []domain.KeyValue, collectionAuth *domain.Auth) (string, error) {
 	req := svc.applyVariables(reqSpec, collectionHeaders, collectionAuth)
 
+	// The method becomes a bare word in most languages, so it can't be quoted.
+	if !validMethod.MatchString(req.Method) {
+		return "", fmt.Errorf("%q is not a valid request method", req.Method)
+	}
+
 	// Parse and execute the template
 	tmpl, err := template.New("code-template").Funcs(template.FuncMap{
-		"last": func(i int, list interface{}) bool {
-			switch v := list.(type) {
-			case []domain.KeyValue:
-				return i == len(v)-1
-			case []domain.FormField:
-				return i == len(v)-1
-			case []string:
-				return i == len(v)-1
-			default:
-				return false
-			}
+		"hasFiles": func(fields []domain.FormField) bool {
+			return slices.ContainsFunc(fields, func(f domain.FormField) bool {
+				return f.Type == domain.FormFieldTypeFile
+			})
 		},
 		"lower": strings.ToLower,
-		"upper": strings.ToUpper,
 		"titleize": func(s string) string {
 			return cases.Title(language.English).String(strings.ToLower(s))
 		},
-		"escape": func(s string) string {
-			s = strings.ReplaceAll(s, "\\", "\\\\")
-			s = strings.ReplaceAll(s, "\"", "\\\"")
-			s = strings.ReplaceAll(s, "\n", "\\n")
-			s = strings.ReplaceAll(s, "\r", "\\r")
-			s = strings.ReplaceAll(s, "\t", "\\t")
-			return s
-		},
-		"join": func(sep string, list []string) string {
-			return strings.Join(list, sep)
-		},
-	}).Parse(codeTmpl)
+		"contentType":   contentType,
+		"isContentType": isContentType,
+	}).Funcs(quoteFuncs).Parse(codeTmpl)
 	if err != nil {
 		return "", err
 	}
@@ -172,63 +206,41 @@ func (svc *Service) generate(codeTmpl string, reqSpec *domain.HTTPRequestSpec, c
 	if err = tmpl.Execute(&buf, req); err != nil {
 		return "", err
 	}
-	out := buf.String()
-
-	// trim the last backslash
-	out = strings.TrimSpace(out)
-	out = strings.TrimSpace(strings.TrimSuffix(out, "\\"))
-	out += "\n"
-
-	return out, nil
+	return strings.TrimSpace(buf.String()) + "\n", nil
 }
 
 func (svc *Service) GeneratePythonRequest(reqSpec *domain.HTTPRequestSpec, collectionHeaders []domain.KeyValue, collectionAuth *domain.Auth) (string, error) {
 	// Define a Go template to generate the Python `requests` code
 	const pythonTemplate = `import requests
-{{- if eq .Request.Body.Type "json" }}
-import json
-{{- end }}
 
-url = "{{ .URL }}"
+url = {{ str .URL }}
 
 headers = {
 {{- range $i, $header := .Request.Headers }}
-	{{- if $header.Enable }}
-     "{{ .Key }}": "{{ .Value }}"{{ if not (last $i $.Request.Headers) }},{{ end }}
-	{{- end }}
+     {{ str .Key }}: {{ str .Value }},
 {{- end }}
 }
 
-{{- if eq .Request.Body.Type "json" }}
-json_data = json.dumps({{ .Request.Body.Data }})
-{{- else if eq .Request.Body.Type "text" }}
-data = '''{{ .Request.Body.Data }}'''
+{{- if or (eq .Request.Body.Type "json") (eq .Request.Body.Type "text") (eq .Request.Body.Type "xml") }}
+data = {{ pyText .Request.Body.Data }}.encode("utf-8")
 {{- else if eq .Request.Body.Type "formData" }}
-files = {
-{{- range $i, $formData := .Request.Body.FormData.Fields }}
-	{{- if $formData.Enable }}
-	{{- if eq $formData.Type "file" }}
-		{{ if eq (len $formData.Files) 1 }}
-	"{{ $formData.Key }}": open("{{ index $formData.Files 0 }}", "rb"){{ if not (last $i $.Request.Body.FormData.Fields) }},{{ end }}
-		{{- else }}
-	"{{ $formData.Key }}": [open(file, "rb") for file in [{{- range $j, $file := $formData.Files }}"{{ $file }}"{{ if not (last $j $formData.Files) }},{{ end }}{{- end }}]]{{ if not (last $i $.Request.Body.FormData.Fields) }},{{ end }}
-		{{- end }}
+files = [
+{{- range .Request.Body.FormData.Fields }}
+	{{- if eq .Type "file" }}
+    ({{ str .Key }}, open({{ str (index .Files 0) }}, "rb")),
 	{{- else }}
-	"{{ $formData.Key }}": "{{ $formData.Value }}"{{ if not (last $i $.Request.Body.FormData.Fields) }},{{ end }}
-	{{- end }}
-	{{- end }}
-{{- end }}
-}
-{{- else if eq .Request.Body.Type "urlEncoded" }}
-data = {
-{{- range $i, $field := .Request.Body.URLEncoded }}
-	{{- if $field.Enable }}
-	"{{ $field.Key }}": "{{ $field.Value }}"{{ if not (last $i $.Request.Body.URLEncoded) }},{{ end }}
+    ({{ str .Key }}, (None, {{ str .Value }})),
 	{{- end }}
 {{- end }}
-}
+]
+{{- else if eq .Request.Body.Type "urlencoded" }}
+data = [
+{{- range .Request.Body.URLEncoded }}
+    ({{ str .Key }}, {{ str .Value }}),
+{{- end }}
+]
 {{- else if eq .Request.Body.Type "binary" }}
-with open("{{ .Request.Body.BinaryFilePath }}", "rb") as f:
+with open({{ str .Request.Body.BinaryFilePath }}, "rb") as f:
     data = f.read()
 {{- else }}
 data = None
@@ -236,16 +248,8 @@ data = None
 
 response = requests.{{ .Method | lower }}(
     url, headers=headers,
-{{- if eq .Request.Body.Type "json" }}
-    data=json_data
-{{- else if eq .Request.Body.Type "text" }}
-    data=data
-{{- else if eq .Request.Body.Type "formData" }}
+{{- if eq .Request.Body.Type "formData" }}
     files=files
-{{- else if eq .Request.Body.Type "urlEncoded" }}
-    data=data
-{{- else if eq .Request.Body.Type "binary" }}
-    data=data
 {{- else }}
     data=data
 {{- end }}
@@ -260,41 +264,31 @@ print(response.text)
 
 func (svc *Service) GenerateCurlCommand(reqSpec *domain.HTTPRequestSpec, collectionHeaders []domain.KeyValue, collectionAuth *domain.Auth) (string, error) {
 	// Define a Go template to generate the `curl` command
-	const curlTemplate = `{{- if eq .Method "HEAD" }}curl --head "{{ .URL }}"{{- else }}curl -X {{ .Method }} "{{ .URL }}"{{- end }} \
-{{- if .Request.Headers }}
-{{- range $i, $header := .Request.Headers }}
-	{{- if $header.Enable }}
-    -H "{{ $header.Key }}: {{ $header.Value }}" \
-	{{- end }}
+	//
+	// Every argument brings its own leading line continuation, so none depends
+	// on what comes before or after it.
+	const curlTemplate = `{{- if eq .Method "HEAD" }}curl --head {{ shell .URL }}{{- else }}curl -X {{ .Method }} {{ shell .URL }}{{- end }}
+{{- if curlGlobs .URL }} \
+    --globoff
 {{- end }}
+{{- range .Request.Headers }} \
+    -H {{ shell (print .Key ": " .Value) }}
 {{- end }}
-{{- if eq .Request.Body.Type "json" }}
-    -d '{{ .Request.Body.Data }}'
-{{- else if eq .Request.Body.Type "text" }}
-    --data '{{ .Request.Body.Data }}'
+{{- if or (eq .Request.Body.Type "json") (eq .Request.Body.Type "text") (eq .Request.Body.Type "xml") }} \
+    --data-raw {{ shell .Request.Body.Data }}
 {{- else if eq .Request.Body.Type "formData" }}
-	{{- range $i, $field := .Request.Body.FormData.Fields }}
-		{{- if $field.Enable }}
-    		{{- if eq $field.Type "file" }}
-				{{- if eq (len $field.Files) 1 }}
-	-F "{{ $field.Key }}=@{{ index $field.Files 0 }}"
-				{{- else }}
-				{{- range $j, $file := $field.Files }}	
-	-F "{{ $field.Key }}[]=@{{ $file }}"{{ if not (last $j $field.Files) }} \{{ end }}
-				{{- end }}
-				{{- end }}
-			{{- else }}
-	-F "{{ $field.Key }}={{ $field.Value }}" {{- if not (last $i $.Request.Body.FormData.Fields) }} \{{- end }}
-			{{- end }} 
+	{{- range .Request.Body.FormData.Fields }}
+		{{- if eq .Type "file" }} \
+    -F {{ curlFile . }}
+		{{- else }} \
+    --form-string {{ shell (print .Key "=" .Value) }}
 		{{- end }}
-    {{- end }}
-{{- else if eq .Request.Body.Type "binary" }}
-	--data-binary "@{{ .Request.Body.BinaryFilePath }}"
-{{- else if eq .Request.Body.Type "urlEncoded" }}
-	{{- range $i, $field := .Request.Body.URLEncoded }}
-		{{- if $field.Enable }}
-	-d "{{ $field.Key }}={{ $field.Value }}"{{ if not (last $i $.Request.Body.URLEncoded) }} \{{ end }}
-    	{{- end }}
+	{{- end }}
+{{- else if eq .Request.Body.Type "binary" }} \
+    --data-binary {{ shell (print "@" .Request.Body.BinaryFilePath) }}
+{{- else if eq .Request.Body.Type "urlencoded" }}
+	{{- range .Request.Body.URLEncoded }} \
+    --data-urlencode {{ curlEncoded . }}
 	{{- end }}
 {{- end }}
 `
@@ -306,90 +300,74 @@ func (svc *Service) GenerateGoRequest(reqSpec *domain.HTTPRequestSpec, collectio
 	const goTemplate = `package main
 
 import (
+{{- if eq .Request.Body.Type "formData" }}
 	"bytes"
+{{- end }}
 	"fmt"
 	"io"
+{{- if eq .Request.Body.Type "formData" }}
 	"mime/multipart"
+{{- end }}
 	"net/http"
+{{- if eq .Request.Body.Type "urlencoded" }}
 	"net/url"
+{{- end }}
+{{- if eq .Request.Body.Type "binary" }}
+	"os"
+{{- else if and (eq .Request.Body.Type "formData") (hasFiles .Request.Body.FormData.Fields) }}
 	"os"
 	"path/filepath"
+{{- end }}
+{{- if or (eq .Request.Body.Type "json") (eq .Request.Body.Type "text") (eq .Request.Body.Type "xml") (eq .Request.Body.Type "urlencoded") }}
 	"strings"
+{{- end }}
 )
 
 func main() {
-	  requestURL := "{{ .URL }}"
+	  requestURL := {{ str .URL }}
 
-      {{- if eq .Request.Body.Type "json" }}
-	  payload := strings.NewReader(` + "`{{ .Request.Body.Data }}`" + `)
-	  {{- else if eq .Request.Body.Type "text" }}
-	  payload := strings.NewReader("{{ .Request.Body.Data }}")
+      {{- if or (eq .Request.Body.Type "json") (eq .Request.Body.Type "text") (eq .Request.Body.Type "xml") }}
+	  payload := strings.NewReader({{ goText .Request.Body.Data }})
 	  {{- else if eq .Request.Body.Type "formData" }}
 	  payload := &bytes.Buffer{}
 	  writer := multipart.NewWriter(payload)
-	  {{- range $i, $field := .Request.Body.FormData.Fields }}
-	  	{{- if $field.Enable }}
-			{{ if eq $field.Type "file" }}
-
-	  			{{- if eq (len $field.Files) 1 }}
-
-	  file, err := os.Open("{{ index $field.Files 0 }}")
-	  if err != nil {
-	  	  fmt.Println(err)
-	  	  return
-	  }
-	  defer file.Close()
-
-	  part, err := writer.CreateFormFile("{{ $field.Key }}", filepath.Base("{{ index $field.Files 0 }}"))
-	  if err != nil {
-	  	  fmt.Println(err)
-	  	  return	
-	  }
-
-	  if _, err := io.Copy(part, file); err != nil {
-	  	  fmt.Println(err)
-	  	  return
-	  }
-				{{- else }}
-	  for _, filePath := range []string{ {{- range $j, $file := $field.Files }}"{{ $file }}"{{ if not (last $j $field.Files) }},{{ end }}{{- end }} } {
-		  file, err := os.Open(filePath)
+	  {{- range .Request.Body.FormData.Fields }}
+	  	{{- if eq .Type "file" }}
+	  {
+		  file, err := os.Open({{ str (index .Files 0) }})
 		  if err != nil {
 			  fmt.Println(err)
 			  return
 		  }
 		  defer file.Close()
 
-		  part, err := writer.CreateFormFile("{{ $field.Key }}", filepath.Base(filePath))
+		  part, err := writer.CreateFormFile({{ str .Key }}, filepath.Base({{ str (index .Files 0) }}))
 		  if err != nil {
 			  fmt.Println(err)
 			  return
-		 }
+		  }
 
-		 if _, err := io.Copy(part, file); err != nil {
-		   fmt.Println(err)
-		   return
-		 }
+		  if _, err := io.Copy(part, file); err != nil {
+			  fmt.Println(err)
+			  return
+		  }
 	  }
-				{{- end }}
-			{{ else }}
-	  _ = writer.WriteField("{{ $field.Key }}", "{{ $field.Value }}")
-	  		{{- end }}
+	  	{{- else }}
+	  _ = writer.WriteField({{ str .Key }}, {{ str .Value }})
 	  	{{- end }}
 	  {{- end }}
 	  if err := writer.Close(); err != nil {
 	  	  fmt.Println(err)
 	  	  return
 	  }
-	  {{- else if eq .Request.Body.Type "urlEncoded" }}
+	  {{- else if eq .Request.Body.Type "urlencoded" }}
 	  data := url.Values{}
 	  {{- range $i, $field := .Request.Body.URLEncoded }}
-	  	{{- if $field.Enable }}
-	  data.Set("{{ $field.Key }}", "{{ $field.Value }}")
-	  	{{- end }}
+	  data.Add({{ str $field.Key }}, {{ str $field.Value }})
 	  {{- end }}
 	  payload := strings.NewReader(data.Encode())
 	  {{- else if eq .Request.Body.Type "binary" }}
-	  file, err := os.Open("{{ .Request.Body.BinaryFilePath }}")
+	  file, err := os.Open({{ str .Request.Body.BinaryFilePath }})
 	  if err != nil {
 	  	  fmt.Println(err)
 	  	  return
@@ -401,19 +379,17 @@ func main() {
 	  {{- end }}
 	  client := &http.Client{}
 
-	  req, err := http.NewRequest("{{ .Method }}", requestURL, payload)
+	  req, err := http.NewRequest({{ str .Method }}, requestURL, payload)
 	  if err != nil {
 	  	  fmt.Println(err)
 	  	  return
       }
 {{- range $i, $header := .Request.Headers }}
-	{{- if $header.Enable }}
-	  req.Header.Add("{{ $header.Key }}", "{{ $header.Value }}")
-	{{- end }}
+	  req.Header.Add({{ str $header.Key }}, {{ str $header.Value }})
 {{- end }}
 {{- if eq .Request.Body.Type "formData" }}
 	  req.Header.Set("Content-Type", writer.FormDataContentType())
-{{- else if eq .Request.Body.Type "urlEncoded" }}
+{{- else if eq .Request.Body.Type "urlencoded" }}
 	  req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 {{- end }}
 
@@ -447,49 +423,43 @@ const fs = require('fs');
 {{- if eq .Request.Body.Type "formData" }}
 const formData = new FormData();
 {{- range $i, $field := .Request.Body.FormData.Fields }}
-	{{- if $field.Enable }}
 		{{- if eq $field.Type "file" }}
 			{{- range $j, $file := $field.Files }}
-formData.append('{{ $field.Key }}', fs.createReadStream('{{ $file }}'));
+formData.append({{ jsStr $field.Key }}, fs.createReadStream({{ jsStr $file }}));
 			{{- end }}
 		{{- else }}
-formData.append('{{ $field.Key }}', '{{ $field.Value }}');
+formData.append({{ jsStr $field.Key }}, {{ jsStr $field.Value }});
 		{{- end }}
-	{{- end }}
 {{- end }}
 {{- end }}
 
 axios({
-    method: '{{ .Method }}',
-    url: '{{ .URL }}',
-    {{- if .Request.Headers }}
+    method: {{ jsStr .Method }},
+    url: {{ jsStr .URL }},
+    {{- if or .Request.Headers (eq .Request.Body.Type "formData") }}
     headers: {
         {{- range $i, $header := .Request.Headers }}
-		{{- if $header.Enable }}
-        '{{ $header.Key }}': '{{ $header.Value }}'{{ if not (last $i $.Request.Headers) }},{{ end }}
-		{{- end }}
+        {{ jsStr $header.Key }}: {{ jsStr $header.Value }},
         {{- end }}
 		{{- if eq .Request.Body.Type "formData" }}
-        ,...formData.getHeaders()
+        ...formData.getHeaders(),
 		{{- end }}
     },
     {{- end }}
     {{- if eq .Request.Body.Type "json" }}
-    data: {{ .Request.Body.Data }},
-    {{- else if eq .Request.Body.Type "text" }}
-    data: '{{ .Request.Body.Data }}',
+    data: {{ jsJSON .Request.Body.Data }},
+    {{- else if or (eq .Request.Body.Type "text") (eq .Request.Body.Type "xml") }}
+    data: {{ jsStr .Request.Body.Data }},
     {{- else if eq .Request.Body.Type "formData" }}
     data: formData,
-    {{- else if eq .Request.Body.Type "urlEncoded" }}
-    data: new URLSearchParams({
+    {{- else if eq .Request.Body.Type "urlencoded" }}
+    data: new URLSearchParams([
 		{{- range $i, $field := .Request.Body.URLEncoded }}
-			{{- if $field.Enable }}
-        '{{ $field.Key }}': '{{ $field.Value }}'{{ if not (last $i $.Request.Body.URLEncoded) }},{{ end }}
-			{{- end }}
+        [{{ jsStr $field.Key }}, {{ jsStr $field.Value }}],
 		{{- end }}
-    }),
+    ]),
     {{- else if eq .Request.Body.Type "binary" }}
-    data: fs.readFileSync('{{ .Request.Body.BinaryFilePath }}'),
+    data: fs.readFileSync({{ jsStr .Request.Body.BinaryFilePath }}),
     {{- end }}
 }).then(response => {
     console.log(response.status);
@@ -503,55 +473,46 @@ axios({
 
 func (svc *Service) GenerateFetchCommand(reqSpec *domain.HTTPRequestSpec, collectionHeaders []domain.KeyValue, collectionAuth *domain.Auth) (string, error) {
 	const fetchTemplate = `{{- if eq .Request.Body.Type "formData" }}
-const FormData = require('form-data');
 const fs = require('fs');
+const path = require('path');
 
 const formData = new FormData();
 {{- range $i, $field := .Request.Body.FormData.Fields }}
-	{{- if $field.Enable }}
 		{{- if eq $field.Type "file" }}
 			{{- range $j, $file := $field.Files }}
-formData.append('{{ $field.Key }}', fs.createReadStream('{{ $file }}'));
+formData.append({{ jsStr $field.Key }}, new Blob([fs.readFileSync({{ jsStr $file }})]), path.basename({{ jsStr $file }}));
 			{{- end }}
 		{{- else }}
-formData.append('{{ $field.Key }}', '{{ $field.Value }}');
+formData.append({{ jsStr $field.Key }}, {{ jsStr $field.Value }});
 		{{- end }}
-	{{- end }}
 {{- end }}
 
 {{- else if eq .Request.Body.Type "binary" }}
 const fs = require('fs');
-const binaryData = fs.readFileSync('{{ .Request.Body.BinaryFilePath }}');
+const binaryData = fs.readFileSync({{ jsStr .Request.Body.BinaryFilePath }});
 
 {{- end }}
-fetch('{{ .URL }}', {
-    method: '{{ .Method }}',
+fetch({{ jsStr .URL }}, {
+    method: {{ jsStr .Method }},
     {{- if .Request.Headers }}
     headers: {
         {{- range $i, $header := .Request.Headers }}
-		{{- if $header.Enable }}
-        '{{ $header.Key }}': '{{ $header.Value }}'{{ if not (last $i $.Request.Headers) }},{{ end }}
-		{{- end }}
+        {{ jsStr $header.Key }}: {{ jsStr $header.Value }},
         {{- end }}
-		{{- if eq .Request.Body.Type "urlEncoded" }}
-        ,'Content-Type': 'application/x-www-form-urlencoded'
-		{{- end }}
     },
     {{- end }}
     {{- if eq .Request.Body.Type "json" }}
-    body: JSON.stringify({{ .Request.Body.Data }}),
-    {{- else if eq .Request.Body.Type "text" }}
-    body: '{{ .Request.Body.Data }}',
+    body: {{ jsBody .Request.Body.Data }},
+    {{- else if or (eq .Request.Body.Type "text") (eq .Request.Body.Type "xml") }}
+    body: {{ jsStr .Request.Body.Data }},
     {{- else if eq .Request.Body.Type "formData" }}
     body: formData,
-    {{- else if eq .Request.Body.Type "urlEncoded" }}
-    body: new URLSearchParams({
+    {{- else if eq .Request.Body.Type "urlencoded" }}
+    body: new URLSearchParams([
 		{{- range $i, $field := .Request.Body.URLEncoded }}
-			{{- if $field.Enable }}
-        '{{ $field.Key }}': '{{ $field.Value }}'{{ if not (last $i $.Request.Body.URLEncoded) }},{{ end }}
-			{{- end }}
+        [{{ jsStr $field.Key }}, {{ jsStr $field.Value }}],
 		{{- end }}
-    }).toString(),
+    ]),
     {{- else if eq .Request.Body.Type "binary" }}
     body: binaryData,
     {{- end }}
@@ -577,45 +538,41 @@ import java.io.IOException
 val client = OkHttpClient()
 
 {{- if eq .Request.Body.Type "json" }}
-val requestBody = """{{ .Request.Body.Data }}""".toRequestBody("application/json".toMediaType())
+val requestBody = {{ kotlinText .Request.Body.Data }}.toRequestBody({{ kotlinStr (contentType .Request "application/json") }}.toMediaType())
 {{- else if eq .Request.Body.Type "text" }}
-val requestBody = """{{ .Request.Body.Data }}""".toRequestBody("text/plain".toMediaType())
+val requestBody = {{ kotlinText .Request.Body.Data }}.toRequestBody({{ kotlinStr (contentType .Request "text/plain") }}.toMediaType())
+{{- else if eq .Request.Body.Type "xml" }}
+val requestBody = {{ kotlinText .Request.Body.Data }}.toRequestBody({{ kotlinStr (contentType .Request "application/xml") }}.toMediaType())
 {{- else if eq .Request.Body.Type "formData" }}
 val requestBody = MultipartBody.Builder()
     .setType(MultipartBody.FORM)
 	{{- range $i, $field := .Request.Body.FormData.Fields }}
-		{{- if $field.Enable }}
 			{{- if eq $field.Type "file" }}
 				{{- range $j, $file := $field.Files }}
-    .addFormDataPart("{{ $field.Key }}", File("{{ $file }}").name, File("{{ $file }}").asRequestBody("application/octet-stream".toMediaType()))
+    .addFormDataPart({{ kotlinStr $field.Key }}, File({{ kotlinStr $file }}).name, File({{ kotlinStr $file }}).asRequestBody("application/octet-stream".toMediaType()))
 				{{- end }}
 			{{- else }}
-    .addFormDataPart("{{ $field.Key }}", "{{ $field.Value }}")
+    .addFormDataPart({{ kotlinStr $field.Key }}, {{ kotlinStr $field.Value }})
 			{{- end }}
-		{{- end }}
 	{{- end }}
     .build()
-{{- else if eq .Request.Body.Type "urlEncoded" }}
+{{- else if eq .Request.Body.Type "urlencoded" }}
 val requestBody = FormBody.Builder()
 	{{- range $i, $field := .Request.Body.URLEncoded }}
-		{{- if $field.Enable }}
-    .add("{{ $field.Key }}", "{{ $field.Value }}")
-		{{- end }}
+    .add({{ kotlinStr $field.Key }}, {{ kotlinStr $field.Value }})
 	{{- end }}
     .build()
 {{- else if eq .Request.Body.Type "binary" }}
-val requestBody = File("{{ .Request.Body.BinaryFilePath }}").asRequestBody("application/octet-stream".toMediaType())
+val requestBody = File({{ kotlinStr .Request.Body.BinaryFilePath }}).asRequestBody({{ kotlinStr (contentType .Request "application/octet-stream") }}.toMediaType())
 {{- else }}
 val requestBody = null
 {{- end }}
 
 val request = Request.Builder()
-    .url("{{ .URL }}")
-    .method("{{ .Method }}", requestBody)
+    .url({{ kotlinStr .URL }})
+    .method({{ kotlinStr .Method }}, requestBody)
     {{- range $i, $header := .Request.Headers }}
-	{{- if $header.Enable }}
-    .addHeader("{{ $header.Key }}", "{{ $header.Value }}")
-    {{- end }}
+    .addHeader({{ kotlinStr $header.Key }}, {{ kotlinStr $header.Value }})
     {{- end }}
     .build()
 
@@ -644,56 +601,55 @@ public class ApiRequest {
 
         {{- if eq .Request.Body.Type "json" }}
         RequestBody requestBody = RequestBody.create(
-            """{{ .Request.Body.Data }}""",
-            MediaType.parse("application/json")
+            {{ javaText .Request.Body.Data }},
+            MediaType.parse({{ str (contentType .Request "application/json") }})
         );
         {{- else if eq .Request.Body.Type "text" }}
         RequestBody requestBody = RequestBody.create(
-            """{{ .Request.Body.Data }}""",
-            MediaType.parse("text/plain")
+            {{ javaText .Request.Body.Data }},
+            MediaType.parse({{ str (contentType .Request "text/plain") }})
+        );
+        {{- else if eq .Request.Body.Type "xml" }}
+        RequestBody requestBody = RequestBody.create(
+            {{ javaText .Request.Body.Data }},
+            MediaType.parse({{ str (contentType .Request "application/xml") }})
         );
         {{- else if eq .Request.Body.Type "formData" }}
         MultipartBody.Builder formBuilder = new MultipartBody.Builder()
             .setType(MultipartBody.FORM);
 		{{- range $i, $field := .Request.Body.FormData.Fields }}
-			{{- if $field.Enable }}
 				{{- if eq $field.Type "file" }}
 					{{- range $j, $file := $field.Files }}
-        formBuilder.addFormDataPart("{{ $field.Key }}", 
-            new File("{{ $file }}").getName(),
-            RequestBody.create(new File("{{ $file }}"), MediaType.parse("application/octet-stream"))
+        formBuilder.addFormDataPart({{ str $field.Key }}, 
+            new File({{ str $file }}).getName(),
+            RequestBody.create(new File({{ str $file }}), MediaType.parse("application/octet-stream"))
         );
 					{{- end }}
 				{{- else }}
-        formBuilder.addFormDataPart("{{ $field.Key }}", "{{ $field.Value }}");
+        formBuilder.addFormDataPart({{ str $field.Key }}, {{ str $field.Value }});
 				{{- end }}
-			{{- end }}
 		{{- end }}
         RequestBody requestBody = formBuilder.build();
-        {{- else if eq .Request.Body.Type "urlEncoded" }}
+        {{- else if eq .Request.Body.Type "urlencoded" }}
         FormBody.Builder formBuilder = new FormBody.Builder();
 		{{- range $i, $field := .Request.Body.URLEncoded }}
-			{{- if $field.Enable }}
-        formBuilder.add("{{ $field.Key }}", "{{ $field.Value }}");
-			{{- end }}
+        formBuilder.add({{ str $field.Key }}, {{ str $field.Value }});
 		{{- end }}
         RequestBody requestBody = formBuilder.build();
         {{- else if eq .Request.Body.Type "binary" }}
         RequestBody requestBody = RequestBody.create(
-            new File("{{ .Request.Body.BinaryFilePath }}"),
-            MediaType.parse("application/octet-stream")
+            new File({{ str .Request.Body.BinaryFilePath }}),
+            MediaType.parse({{ str (contentType .Request "application/octet-stream") }})
         );
         {{- else }}
         RequestBody requestBody = null;
         {{- end }}
 
         Request request = new Request.Builder()
-            .url("{{ .URL }}")
-            .method("{{ .Method }}", requestBody)
+            .url({{ str .URL }})
+            .method({{ str .Method }}, requestBody)
 			{{- range $i, $header := .Request.Headers }}
-			{{- if $header.Enable }}
-            .addHeader("{{ $header.Key }}", "{{ $header.Value }}")
-            {{- end }}
+            .addHeader({{ str $header.Key }}, {{ str $header.Value }})
             {{- end }}
             .build();
 
@@ -718,72 +674,45 @@ public class ApiRequest {
 func (svc *Service) GenerateRubyNetHttpCommand(reqSpec *domain.HTTPRequestSpec, collectionHeaders []domain.KeyValue, collectionAuth *domain.Auth) (string, error) {
 	const rubyTemplate = `require 'net/http'
 require 'uri'
-{{- if eq .Request.Body.Type "json" }}
-require 'json'
-{{- else if eq .Request.Body.Type "formData" }}
-require 'net/http/post/multipart'
-{{- end }}
 
-uri = URI.parse("{{ .URL }}")
+uri = URI.parse({{ rubyStr .URL }})
 http = Net::HTTP.new(uri.host, uri.port)
 http.use_ssl = uri.scheme == "https"
 
-{{- if eq .Request.Body.Type "formData" }}
-{{- range $i, $field := .Request.Body.FormData.Fields }}
-	{{- if $field.Enable }}
-		{{- if eq $field.Type "file" }}
-			{{- range $j, $file := $field.Files }}
-file_{{ $i }}_{{ $j }} = File.open("{{ $file }}")
-			{{- end }}
-		{{- end }}
-	{{- end }}
-{{- end }}
-
-request = Net::HTTP::Post::Multipart.new(
-  uri.request_uri,
-  {
-	{{- range $i, $field := .Request.Body.FormData.Fields }}
-		{{- if $field.Enable }}
-			{{- if eq $field.Type "file" }}
-				{{- range $j, $file := $field.Files }}
-    "{{ $field.Key }}" => UploadIO.new(file_{{ $i }}_{{ $j }}, "application/octet-stream", "{{ $file }}"),
-				{{- end }}
-			{{- else }}
-    "{{ $field.Key }}" => "{{ $field.Value }}",
-			{{- end }}
-		{{- end }}
-	{{- end }}
-  }
-)
-{{- else }}
 request = Net::HTTP::{{ .Method | titleize }}.new(uri.request_uri)
-{{- end }}
 
 {{- range $i, $header := .Request.Headers }}
-{{- if $header.Enable }}
-request["{{ $header.Key }}"] = "{{ $header.Value }}"
-{{- end }}
+request[{{ rubyStr $header.Key }}] = {{ rubyStr $header.Value }}
 {{- end }}
 
-{{- if ne .Request.Body.Type "formData" }}
 {{- if eq .Request.Body.Type "json" }}
-request.body = {{ .Request.Body.Data }}
-request["Content-Type"] = "application/json"
+request.body = {{ rubyText .Request.Body.Data }}
+request["Content-Type"] = {{ rubyStr (contentType .Request "application/json") }}
 {{- else if eq .Request.Body.Type "text" }}
-request.body = "{{ .Request.Body.Data }}"
-request["Content-Type"] = "text/plain"
-{{- else if eq .Request.Body.Type "urlEncoded" }}
-request.set_form_data({
+request.body = {{ rubyText .Request.Body.Data }}
+request["Content-Type"] = {{ rubyStr (contentType .Request "text/plain") }}
+{{- else if eq .Request.Body.Type "xml" }}
+request.body = {{ rubyText .Request.Body.Data }}
+request["Content-Type"] = {{ rubyStr (contentType .Request "application/xml") }}
+{{- else if eq .Request.Body.Type "urlencoded" }}
+request.set_form_data([
 	{{- range $i, $field := .Request.Body.URLEncoded }}
-		{{- if $field.Enable }}
-  "{{ $field.Key }}" => "{{ $field.Value }}"{{ if not (last $i $.Request.Body.URLEncoded) }},{{ end }}
+  [{{ rubyStr $field.Key }}, {{ rubyStr $field.Value }}],
+	{{- end }}
+])
+{{- else if eq .Request.Body.Type "binary" }}
+request.body = File.read({{ rubyStr .Request.Body.BinaryFilePath }})
+request["Content-Type"] = {{ rubyStr (contentType .Request "application/octet-stream") }}
+{{- else if eq .Request.Body.Type "formData" }}
+request.set_form([
+	{{- range .Request.Body.FormData.Fields }}
+		{{- if eq .Type "file" }}
+  [{{ rubyStr .Key }}, File.open({{ rubyStr (index .Files 0) }}, "rb")],
+		{{- else }}
+  [{{ rubyStr .Key }}, {{ rubyStr .Value }}],
 		{{- end }}
 	{{- end }}
-})
-{{- else if eq .Request.Body.Type "binary" }}
-request.body = File.read("{{ .Request.Body.BinaryFilePath }}")
-request["Content-Type"] = "application/octet-stream"
-{{- end }}
+], "multipart/form-data")
 {{- end }}
 
 response = http.request(request)
@@ -798,9 +727,10 @@ func (svc *Service) GenerateDotNetHttpClientCommand(reqSpec *domain.HTTPRequestS
 	const dotNetTemplate = `using System;
 using System.IO;
 using System.Net.Http;
+using System.Net.Http.Headers;
 using System.Text;
 using System.Threading.Tasks;
-{{- if eq .Request.Body.Type "urlEncoded" }}
+{{- if eq .Request.Body.Type "urlencoded" }}
 using System.Collections.Generic;
 {{- end }}
 
@@ -808,47 +738,48 @@ public class Program {
     private static readonly HttpClient client = new HttpClient();
 
     public static async Task Main(string[] args) {
-        var url = "{{ .URL }}";
+        var url = {{ str .URL }};
         var request = new HttpRequestMessage(HttpMethod.{{ .Method | titleize }}, url);
         
         {{- range $i, $header := .Request.Headers }}
-		{{- if $header.Enable }}
-        request.Headers.Add("{{ $header.Key }}", "{{ $header.Value }}");
-        {{- end }}
+		{{- if not (isContentType $header) }}
+        request.Headers.Add({{ str $header.Key }}, {{ str $header.Value }});
+		{{- end }}
         {{- end }}
         
         {{- if eq .Request.Body.Type "json" }}
-        request.Content = new StringContent("""{{ .Request.Body.Data }}""", Encoding.UTF8, "application/json");
+        request.Content = new StringContent({{ csText .Request.Body.Data }}, Encoding.UTF8);
+        request.Content.Headers.ContentType = MediaTypeHeaderValue.Parse({{ str (contentType .Request "application/json") }});
         {{- else if eq .Request.Body.Type "text" }}
-        request.Content = new StringContent("""{{ .Request.Body.Data }}""", Encoding.UTF8, "text/plain");
+        request.Content = new StringContent({{ csText .Request.Body.Data }}, Encoding.UTF8);
+        request.Content.Headers.ContentType = MediaTypeHeaderValue.Parse({{ str (contentType .Request "text/plain") }});
+        {{- else if eq .Request.Body.Type "xml" }}
+        request.Content = new StringContent({{ csText .Request.Body.Data }}, Encoding.UTF8);
+        request.Content.Headers.ContentType = MediaTypeHeaderValue.Parse({{ str (contentType .Request "application/xml") }});
         {{- else if eq .Request.Body.Type "formData" }}
         var formData = new MultipartFormDataContent();
 		{{- range $i, $field := .Request.Body.FormData.Fields }}
-			{{- if $field.Enable }}
 				{{- if eq $field.Type "file" }}
 					{{- range $j, $file := $field.Files }}
-        var fileStream{{ $i }}_{{ $j }} = File.OpenRead("{{ $file }}");
-        formData.Add(new StreamContent(fileStream{{ $i }}_{{ $j }}), "{{ $field.Key }}", Path.GetFileName("{{ $file }}"));
+        var fileStream{{ $i }}_{{ $j }} = File.OpenRead({{ str $file }});
+        formData.Add(new StreamContent(fileStream{{ $i }}_{{ $j }}), {{ str $field.Key }}, Path.GetFileName({{ str $file }}));
 					{{- end }}
 				{{- else }}
-        formData.Add(new StringContent("{{ $field.Value }}"), "{{ $field.Key }}");
+        formData.Add(new StringContent({{ str $field.Value }}), {{ str $field.Key }});
 				{{- end }}
-			{{- end }}
 		{{- end }}
         request.Content = formData;
-        {{- else if eq .Request.Body.Type "urlEncoded" }}
-        var formData = new FormUrlEncodedContent(new[] {
+        {{- else if eq .Request.Body.Type "urlencoded" }}
+        var formData = new FormUrlEncodedContent(new KeyValuePair<string, string>[] {
 			{{- range $i, $field := .Request.Body.URLEncoded }}
-				{{- if $field.Enable }}
-            new KeyValuePair<string, string>("{{ $field.Key }}", "{{ $field.Value }}"){{ if not (last $i $.Request.Body.URLEncoded) }},{{ end }}
-				{{- end }}
+            new KeyValuePair<string, string>({{ str $field.Key }}, {{ str $field.Value }}),
 			{{- end }}
         });
         request.Content = formData;
         {{- else if eq .Request.Body.Type "binary" }}
-        var fileBytes = File.ReadAllBytes("{{ .Request.Body.BinaryFilePath }}");
+        var fileBytes = File.ReadAllBytes({{ str .Request.Body.BinaryFilePath }});
         request.Content = new ByteArrayContent(fileBytes);
-        request.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/octet-stream");
+        request.Content.Headers.ContentType = MediaTypeHeaderValue.Parse({{ str (contentType .Request "application/octet-stream") }});
         {{- end }}
 
         HttpResponseMessage response = await client.SendAsync(request);
