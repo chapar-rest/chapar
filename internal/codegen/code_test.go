@@ -24,7 +24,7 @@ func TestGenerateCurlCommand(t *testing.T) {
 					},
 				},
 			},
-			contains: []string{"curl", "-X GET", "https://api.example.com/users", "-H \"Authorization: Bearer token123\""},
+			contains: []string{"curl", "-X GET", "https://api.example.com/users", "-H 'Authorization: Bearer token123'"},
 		},
 		{
 			name: "HEAD request",
@@ -47,7 +47,7 @@ func TestGenerateCurlCommand(t *testing.T) {
 					},
 				},
 			},
-			contains: []string{"curl", "-X POST", "-d '{\"name\": \"Test\"}'"},
+			contains: []string{"curl", "-X POST", "--data-raw '{\"name\": \"Test\"}'"},
 		},
 		{
 			name: "POST with urlEncoded",
@@ -63,7 +63,7 @@ func TestGenerateCurlCommand(t *testing.T) {
 					},
 				},
 			},
-			contains: []string{"curl", "-X POST", "-d \"name=test\""},
+			contains: []string{"curl", "-X POST", "--data-urlencode 'name=test'"},
 		},
 	}
 
@@ -104,7 +104,7 @@ func TestGeneratePythonRequest(t *testing.T) {
 					},
 				},
 			},
-			contains: []string{"import requests", "import json", "json_data = json.dumps", "requests.post"},
+			contains: []string{"import requests", "data = '''{\"name\": \"Test\"}'''", "requests.post"},
 		},
 		{
 			name: "GET with text body",

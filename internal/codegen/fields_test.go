@@ -30,6 +30,9 @@ func generators(svc *Service) map[string]generateFunc {
 	}
 }
 
+// hostile tries to end the string it is placed in, or to be expanded by it.
+const hostile = "'\"`\\ $HOME $(echo x) ${1+1} #{1+1} \\u0041 ''' \"\"\" end\"\\"
+
 func textField(key, value string) domain.FormField {
 	return domain.FormField{Type: domain.FormFieldTypeText, Key: key, Value: value, Enable: true}
 }
@@ -149,16 +152,31 @@ func TestGenerateCurlCommandArguments(t *testing.T) {
 		{name: "empty form", body: formBody()},
 		{
 			name: "mixed form", body: mixedForm(),
-			want: []string{"-F", "one=@/tmp/a.txt", "-F", "name=test", "-F", "many=@/tmp/b.txt", "-F", "many=@/tmp/c.txt"},
+			want: []string{"-F", "one=@/tmp/a.txt", "--form-string", "name=test", "-F", "many=@/tmp/b.txt", "-F", "many=@/tmp/c.txt"},
 		},
 		{
 			name: "mixed form with headers", body: mixedForm(),
 			headers: []domain.KeyValue{{Key: "X-On", Value: "1", Enable: true}, {Key: "X-Off", Value: "1"}},
-			want:    []string{"-H", "X-On: 1", "-F", "one=@/tmp/a.txt", "-F", "name=test", "-F", "many=@/tmp/b.txt", "-F", "many=@/tmp/c.txt"},
+			want:    []string{"-H", "X-On: 1", "-F", "one=@/tmp/a.txt", "--form-string", "name=test", "-F", "many=@/tmp/b.txt", "-F", "many=@/tmp/c.txt"},
 		},
 		{
 			name: "body ending in a backslash", body: domain.Body{Type: domain.RequestBodyTypeText, Data: `a\`},
-			want: []string{"--data", `a\`},
+			want: []string{"--data-raw", `a\`},
+		},
+		{
+			name:    "hostile values",
+			body:    formBody(textField("it's", hostile), fileField("f", `/tmp/a;b,"c".txt`)),
+			headers: []domain.KeyValue{{Key: "X-On", Value: hostile, Enable: true}},
+			want:    []string{"-H", "X-On: " + hostile, "--form-string", "it's=" + hostile, "-F", `f=@"/tmp/a;b,\"c\".txt"`},
+		},
+		{
+			name: "hostile body", body: domain.Body{Type: domain.RequestBodyTypeXML, Data: "@" + hostile},
+			want: []string{"--data-raw", "@" + hostile},
+		},
+		{
+			name: "hostile urlencoded",
+			body: domain.Body{Type: domain.RequestBodyTypeUrlencoded, URLEncoded: []domain.KeyValue{{Key: "a=b", Value: hostile, Enable: true}}},
+			want: []string{"--data-urlencode", "a%3Db=" + hostile},
 		},
 	}
 	for _, tt := range tests {
@@ -193,6 +211,8 @@ func TestGenerateGoRequestCompiles(t *testing.T) {
 		"urlencoded": {Type: domain.RequestBodyTypeUrlencoded, URLEncoded: []domain.KeyValue{{Key: "a", Value: "b", Enable: true}}},
 		"text form":  formBody(textField("a", "b")),
 		"mixed form": mixedForm(),
+		"xml":        {Type: domain.RequestBodyTypeXML, Data: "<a>" + hostile + "</a>"},
+		"hostile":    formBody(textField(hostile, hostile), fileField(hostile, hostile)),
 	} {
 		t.Run(name, func(t *testing.T) {
 			code, err := (&Service{}).GenerateGoRequest(postSpec(body), nil, nil)
