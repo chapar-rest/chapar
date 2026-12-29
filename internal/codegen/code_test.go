@@ -56,7 +56,7 @@ func TestGenerateCurlCommand(t *testing.T) {
 				URL:    "https://api.example.com/users",
 				Request: &domain.HTTPRequest{
 					Body: domain.Body{
-						Type: "urlEncoded",
+						Type: domain.RequestBodyTypeUrlencoded,
 						URLEncoded: []domain.KeyValue{
 							{Key: "name", Value: "test", Enable: true},
 						},
@@ -127,14 +127,14 @@ func TestGeneratePythonRequest(t *testing.T) {
 				URL:    "https://api.example.com/resource",
 				Request: &domain.HTTPRequest{
 					Body: domain.Body{
-						Type: "urlEncoded",
+						Type: domain.RequestBodyTypeUrlencoded,
 						URLEncoded: []domain.KeyValue{
 							{Key: "username", Value: "test", Enable: true},
 						},
 					},
 				},
 			},
-			contains: []string{"import requests", "data = {", "\"username\": \"test\""},
+			contains: []string{"import requests", "data = [", "(\"username\", \"test\")"},
 		},
 	}
 
@@ -181,14 +181,14 @@ func TestGenerateGoRequest(t *testing.T) {
 				URL:    "https://api.example.com/resource",
 				Request: &domain.HTTPRequest{
 					Body: domain.Body{
-						Type: "urlEncoded",
+						Type: domain.RequestBodyTypeUrlencoded,
 						URLEncoded: []domain.KeyValue{
 							{Key: "username", Value: "test", Enable: true},
 						},
 					},
 				},
 			},
-			contains: []string{"package main", "url.Values{}", "data.Set", "application/x-www-form-urlencoded"},
+			contains: []string{"package main", "url.Values{}", "data.Add", "application/x-www-form-urlencoded"},
 		},
 	}
 
@@ -235,7 +235,7 @@ func TestGenerateAxiosCommand(t *testing.T) {
 				URL:    "https://api.example.com/resource",
 				Request: &domain.HTTPRequest{
 					Body: domain.Body{
-						Type: "urlEncoded",
+						Type: domain.RequestBodyTypeUrlencoded,
 						URLEncoded: []domain.KeyValue{
 							{Key: "username", Value: "test", Enable: true},
 						},
@@ -376,7 +376,7 @@ func TestGenerateCurlCommandContinuesLinesWithoutHeaders(t *testing.T) {
 	}{
 		{name: "json", body: domain.Body{Type: "json", Data: `{"name": "Test"}`}},
 		{name: "text", body: domain.Body{Type: "text", Data: "hello"}},
-		{name: "urlEncoded", body: domain.Body{Type: "urlEncoded", URLEncoded: []domain.KeyValue{{Key: "name", Value: "test", Enable: true}}}},
+		{name: "urlEncoded", body: domain.Body{Type: domain.RequestBodyTypeUrlencoded, URLEncoded: []domain.KeyValue{{Key: "name", Value: "test", Enable: true}}}},
 		{name: "binary", body: domain.Body{Type: "binary", BinaryFilePath: "/tmp/data.bin"}},
 	}
 
@@ -397,7 +397,7 @@ func TestGenerateCurlCommandContinuesLinesWithoutHeaders(t *testing.T) {
 				t.Fatalf("expected a multi-line command, got:\n%s", code)
 			}
 			for _, line := range lines[:len(lines)-1] {
-				if !strings.HasSuffix(strings.TrimRight(line, " \t"), `\`) {
+				if !strings.HasSuffix(line, `\`) {
 					t.Errorf("line %q does not end with a line continuation, command would break:\n%s", line, code)
 				}
 			}
