@@ -667,6 +667,36 @@ func TestFilesystemV2_DeleteEnvironment(t *testing.T) {
 	assert.Equal(t, env1.MetaData.Name, environments[0].MetaData.Name, "expected remaining environment name to be 'NotToDeleteEnv'")
 }
 
+func TestFilesystemV2_EnvironmentWithSlashInName(t *testing.T) {
+	fs, cleanup := setupTest(t)
+	defer cleanup()
+
+	env := domain.NewEnvironment("project/dev")
+	env.Spec.Values = append(env.Spec.Values, domain.KeyValue{Key: "HOST", Value: "dev.local"})
+	assert.NoError(t, fs.CreateEnvironment(env))
+
+	environments, err := fs.LoadEnvironments()
+	assert.NoError(t, err)
+	assert.Len(t, environments, 1)
+	assert.Equal(t, "project/dev", environments[0].MetaData.Name)
+	assert.Equal(t, "dev.local", environments[0].Spec.Values[0].Value)
+
+	// Rename to another slash-containing name
+	env.MetaData.Name = "project/prod"
+	assert.NoError(t, fs.UpdateEnvironment(env))
+
+	environments, err = fs.LoadEnvironments()
+	assert.NoError(t, err)
+	assert.Len(t, environments, 1)
+	assert.Equal(t, "project/prod", environments[0].MetaData.Name)
+
+	// Delete the slash-named environment cleanly
+	assert.NoError(t, fs.DeleteEnvironment(env))
+	environments, err = fs.LoadEnvironments()
+	assert.NoError(t, err)
+	assert.Empty(t, environments)
+}
+
 func TestFilesystemV2_LoadWorkspaces(t *testing.T) {
 	fs, cleanup := setupTest(t)
 	defer cleanup()

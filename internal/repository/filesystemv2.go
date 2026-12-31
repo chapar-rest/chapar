@@ -403,8 +403,11 @@ func (f *FilesystemV2) LoadEnvironments() ([]*domain.Environment, error) {
 }
 
 func (f *FilesystemV2) CreateEnvironment(environment *domain.Environment) error {
+	if err := f.writeEnvironmentFile(environment, false); err != nil {
+		return err
+	}
 	f.entities.Set(environment.ID(), environment.GetName())
-	return f.writeEnvironmentFile(environment, false)
+	return nil
 }
 
 func (f *FilesystemV2) UpdateEnvironment(environment *domain.Environment) error {
@@ -421,7 +424,7 @@ func (f *FilesystemV2) UpdateEnvironment(environment *domain.Environment) error 
 			return err
 		}
 
-		anotherFileExists, err := doesFileNameExistWithDifferentID(filepath.Join(path, environment.GetName()+".yaml"), environment.ID())
+		anotherFileExists, err := doesFileNameExistWithDifferentID(filepath.Join(path, sanitizeEntityFileName(environment.GetName())+".yaml"), environment.ID())
 		if err != nil {
 			return fmt.Errorf("failed to check if another file with the same name exists: %w", err)
 		}
@@ -429,7 +432,7 @@ func (f *FilesystemV2) UpdateEnvironment(environment *domain.Environment) error 
 			environment.SetName(f.ensureUniqueName(path, environment.GetName(), ".yaml"))
 		}
 
-		if err := f.renameEntity(path, oldEntityName+".yaml", environment.GetName()+".yaml"); err != nil {
+		if err := f.renameEntity(path, sanitizeEntityFileName(oldEntityName)+".yaml", sanitizeEntityFileName(environment.GetName())+".yaml"); err != nil {
 			return fmt.Errorf("cannot rename environment with ID %s: %v", environment.ID(), err)
 		}
 
@@ -672,13 +675,20 @@ func (f *FilesystemV2) deleteEntity(path string, e Entity) error {
 		return nil
 	} else {
 		// For other entities, we delete the specific file
-		filePath := filepath.Join(path, e.GetName()+".yaml")
+		filePath := filepath.Join(path, sanitizeEntityFileName(e.GetName())+".yaml")
 		if err := os.Remove(filePath); err != nil {
 			return fmt.Errorf("failed to delete entity: %w", err)
 		}
 	}
 
 	return nil
+}
+
+// sanitizeEntityFileName replaces path separators in an entity's display name
+// so the entity is stored as a single flat file while preserving its display name
+// inside the YAML metadata.
+func sanitizeEntityFileName(name string) string {
+	return strings.NewReplacer("/", "_", "\\", "_").Replace(name)
 }
 
 // writeFile, writes the protofile, request and environment files to the filesystem.
@@ -694,7 +704,7 @@ func (f *FilesystemV2) writeFile(path string, e Entity, override bool) error {
 		return fmt.Errorf("failed to marshal entity %s", e.GetName())
 	}
 
-	filePath := filepath.Join(path, e.GetName()+".yaml")
+	filePath := filepath.Join(path, sanitizeEntityFileName(e.GetName())+".yaml")
 	return os.WriteFile(filePath, data, 0644)
 }
 
@@ -716,7 +726,7 @@ func (f *FilesystemV2) renameEntity(path string, oldName, newName string) error 
 }
 
 func (f *FilesystemV2) ensureUniqueName(path, name, extension string) string {
-	filePath := filepath.Join(path, name+extension)
+	filePath := filepath.Join(path, sanitizeEntityFileName(name)+extension)
 	if _, err := os.Stat(filePath); os.IsNotExist(err) {
 		return name
 	}
@@ -724,7 +734,7 @@ func (f *FilesystemV2) ensureUniqueName(path, name, extension string) string {
 	// If the file already exists, append a suffix to make it unique
 	for i := 1; ; i++ {
 		newName := fmt.Sprintf("%s_%d", name, i)
-		newFilePath := filepath.Join(path, newName+extension)
+		newFilePath := filepath.Join(path, sanitizeEntityFileName(newName)+extension)
 		if _, err := os.Stat(newFilePath); os.IsNotExist(err) {
 			return newName
 		}
